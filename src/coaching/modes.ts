@@ -9,13 +9,23 @@
 import { CoachingMode } from '../config';
 
 export interface ModeConfig {
-  id: CoachingMode;
+  id: CoachingMode | 'teleprompter';
   name: string;
   emoji: string;
   description: string;
   systemPrompt: string;
   triggerHints: string[];
 }
+
+// ─── Teleprompter mode (Gemini Live only) ───
+export const TELEPROMPTER_MODE: ModeConfig = {
+  id: 'teleprompter',
+  name: 'Teleprompter',
+  emoji: '🎤',
+  description: 'AI feeds you a speech line by line through your earpiece',
+  systemPrompt: '', // Prompt is built dynamically in pipeline-gemini.ts
+  triggerHints: [],
+};
 
 export const COACHING_MODES: Record<CoachingMode, ModeConfig> = {
   social: {

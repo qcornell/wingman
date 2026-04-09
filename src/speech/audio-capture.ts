@@ -10,6 +10,7 @@
 import { NativeModules, NativeEventEmitter, Platform, PermissionsAndroid } from 'react-native';
 import { pipeline } from '../agents/pipeline';
 import { cloudPipeline } from '../agents/pipeline-cloud';
+import { geminiPipeline } from '../agents/pipeline-gemini';
 import { RuntimeConfig } from '../config';
 
 const { WingmanAudio } = NativeModules;
@@ -85,7 +86,9 @@ async function startAndroidCapture(): Promise<boolean> {
 
     subscription = emitter.addListener('onAudioChunk', (event: { data: string }) => {
       // Route to active pipeline
-      if (RuntimeConfig.pipelineMode === 'cloud') {
+      if (RuntimeConfig.pipelineMode === 'gemini') {
+        geminiPipeline.feedAudioBase64(event.data);
+      } else if (RuntimeConfig.pipelineMode === 'cloud') {
         cloudPipeline.feedAudioBase64(event.data);
       } else {
         pipeline.feedAudioBase64(event.data);
@@ -205,7 +208,9 @@ async function startIOSCapture(): Promise<boolean> {
           if (base64Data && base64Data.length > 80) {
             // Skip WAV header (44 bytes = ~60 base64 chars)
             const pcmBase64 = base64Data.substring(60);
-            if (RuntimeConfig.pipelineMode === 'cloud') {
+            if (RuntimeConfig.pipelineMode === 'gemini') {
+              geminiPipeline.feedAudioBase64(pcmBase64);
+            } else if (RuntimeConfig.pipelineMode === 'cloud') {
               cloudPipeline.feedAudioBase64(pcmBase64);
             } else {
               pipeline.feedAudioBase64(pcmBase64);

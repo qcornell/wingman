@@ -70,11 +70,12 @@ export const RuntimeConfig = {
   deepgramApiKey: '',
   groqApiKey: '',
   openaiApiKey: '',
+  geminiApiKey: '',
   activeMode: 'social' as CoachingMode,
   outputMode: 'text' as 'text' | 'whisper',
   userName: '',
   /** 'cloud' = use backend (production), 'local' = direct API keys (dev/BYO) */
-  pipelineMode: 'cloud' as 'cloud' | 'local',
+  pipelineMode: 'cloud' as 'cloud' | 'local' | 'gemini',
 };
 
 // ─── Supabase (public, safe to embed) ───
@@ -96,14 +97,18 @@ export function setApiKeys(keys: {
   deepgram?: string;
   groq?: string;
   openai?: string;
+  gemini?: string;
   deepgramKey?: string;
   groqKey?: string;
   openaiKey?: string;
+  geminiKey?: string;
 }) {
   const dg = keys.deepgram || keys.deepgramKey;
   const gq = keys.groq || keys.groqKey;
   const oa = keys.openai || keys.openaiKey;
+  const gm = keys.gemini || keys.geminiKey;
   if (dg) RuntimeConfig.deepgramApiKey = dg;
   if (gq) RuntimeConfig.groqApiKey = gq;
   if (oa) RuntimeConfig.openaiApiKey = oa;
+  if (gm) RuntimeConfig.geminiApiKey = gm;
 }

@@ -32,12 +32,19 @@ import {
 
 import { pipeline, PipelineStatus } from './src/agents/pipeline';
 import { cloudPipeline } from './src/agents/pipeline-cloud';
+import { geminiPipeline, WingmanMode } from './src/agents/pipeline-gemini';
 import { getAllModes, getModeConfig, ModeConfig } from './src/coaching/modes';
 import { RuntimeConfig, setApiKeys, CoachingMode } from './src/config';
 import {
   startAudioCapture,
   stopAudioCapture,
 } from './src/speech/audio-capture';
+import {
+  initAudioPlayback,
+  enqueueAudioChunk,
+  flushAudioBuffer,
+  stopAudioPlayback,
+} from './src/speech/audio-playback';
 import * as Speech from 'expo-speech';
 import { loadSavedConfig, saveConfig } from './src/config/storage';
 import { summarizeConversation } from './src/memory/store';
@@ -88,9 +95,10 @@ const P = {
 };
 
 const MODES: {
-  key: CoachingMode;
+  key: CoachingMode | 'teleprompter';
   label: string;
   color: string;
+  geminiOnly?: boolean;
 }[] = [
   { key: 'social', label: 'Social', color: P.cyan },
   { key: 'sales', label: 'Sales', color: P.blue },
@@ -98,6 +106,7 @@ const MODES: {
   { key: 'networking', label: 'Network', color: P.indigo },
   { key: 'debate', label: 'Debate', color: '#FFD93D' },
   { key: 'interview', label: 'Interview', color: P.violet },
+  { key: 'teleprompter', label: 'Prompter', color: P.success, geminiOnly: true },
 ];
 
 const centeredCircle = (scale: number, color: string) => ({
@@ -798,16 +807,16 @@ const HudModePanel = React.memo<HudModePanelProps>(
             />
 
             <View style={s.hudListWrap}>
-              {MODES.map((m, idx) => {
+              {MODES.filter(m => !m.geminiOnly || RuntimeConfig.pipelineMode === 'gemini').map((m, idx) => {
                 const isSelected = selectedIdx === idx;
                 return (
                   <Animated.View
                     key={m.key}
                     style={{
-                      opacity: itemAnims[idx],
+                      opacity: itemAnims[Math.min(idx, itemAnims.length - 1)],
                       transform: [
                         {
-                          translateX: itemAnims[idx].interpolate({
+                          translateX: itemAnims[Math.min(idx, itemAnims.length - 1)].interpolate({
                             inputRange: [0, 1],
                             outputRange: [-16, 0],
                           }),
@@ -816,7 +825,7 @@ const HudModePanel = React.memo<HudModePanelProps>(
                     }}
                   >
                     <Pressable
-                      onPress={() => handlePress(m.key, idx)}
+                      onPress={() => handlePress(m.key as CoachingMode, idx)}
                       style={({ pressed }) => [
                         s.hudModeItem,
                         isSelected && s.hudModeItemSelected,
@@ -839,6 +848,9 @@ const HudModePanel = React.memo<HudModePanelProps>(
                       >
                         {m.label}
                       </Text>
+                      {m.geminiOnly && (
+                        <Text style={{ fontSize: 9, color: P.success, marginLeft: 8, letterSpacing: 1, fontWeight: '700', opacity: 0.7 }}>GEMINI</Text>
+                      )}
                     </Pressable>
                   </Animated.View>
                 );
@@ -855,7 +867,7 @@ const HudModePanel = React.memo<HudModePanelProps>(
 //  APP
 // ══════════════════════════════════════════════════════════
 
-type AppState = 'idle' | 'selecting' | 'active' | 'settings';
+type AppState = 'idle' | 'selecting' | 'active' | 'settings' | 'teleprompter-input';
 
 export default function App() {
   // ── State ──
@@ -873,10 +885,19 @@ export default function App() {
   const [settingsDeepgram, setSettingsDeepgram] = useState('');
   const [settingsGroq, setSettingsGroq] = useState('');
   const [settingsOpenai, setSettingsOpenai] = useState('');
+  const [settingsGemini, setSettingsGemini] = useState('');
   const [settingsName, setSettingsName] = useState('');
   const [keysLoaded, setKeysLoaded] = useState(false);
-  const [useCloud, setUseCloud] = useState(true); // default to cloud mode
+  const [pipelineTab, setPipelineTab] = useState<'gemini' | 'cloud' | 'local'>('gemini');
   const [suggestionsRemaining, setSuggestionsRemaining] = useState<number | null>(null);
+
+  // Teleprompter state
+  const [teleprompterScript, setTeleprompterScript] = useState('');
+  const [teleprompterTopic, setTeleprompterTopic] = useState('');
+  const [teleprompterInputMode, setTeleprompterInputMode] = useState<'script' | 'topic'>('topic');
+
+  // Gemini output transcript (what Gemini whispered)
+  const [geminiWhisper, setGeminiWhisper] = useState('');
 
   // Auth state
   const [authEmail, setAuthEmail] = useState('');
@@ -915,15 +936,16 @@ export default function App() {
   const stopSession = useCallback(() => {
     stopAudioCapture();
     Speech.stop(); // Stop any ongoing TTS
+    stopAudioPlayback(); // Stop Gemini audio playback
 
-    const isCloud = RuntimeConfig.pipelineMode === 'cloud';
+    const pMode = RuntimeConfig.pipelineMode;
 
-    if (isCloud) {
-      // Cloud mode: end session server-side (summary + cleanup + key revocation)
+    if (pMode === 'gemini') {
+      geminiPipeline.stop();
+    } else if (pMode === 'cloud') {
       cloudPipeline.endSession(elapsed).catch(() => {});
     } else {
       pipeline.stop();
-      // Local mode: summarize locally if we have a transcript
       const fullTranscript = pipeline.getTranscriptHistory();
       if (fullTranscript.trim() && elapsed > 10) {
         summarizeConversation(fullTranscript, mode, elapsed).catch(() => {});
@@ -935,6 +957,7 @@ export default function App() {
     setSuggestions([]);
     setTranscript('');
     setLiveTranscript('');
+    setGeminiWhisper('');
     setElapsed(0);
     setSuggestionsRemaining(null);
   }, [mode, elapsed]);
@@ -950,8 +973,13 @@ export default function App() {
         setSettingsDeepgram(RuntimeConfig.deepgramApiKey || '');
         setSettingsGroq(RuntimeConfig.groqApiKey || '');
         setSettingsOpenai(RuntimeConfig.openaiApiKey || '');
+        setSettingsGemini(RuntimeConfig.geminiApiKey || '');
         setSettingsName(RuntimeConfig.userName || '');
         if (cfg.mode) setMode(cfg.mode);
+        // Restore pipeline tab from saved pipelineMode
+        if (cfg.pipelineMode === 'gemini' || cfg.pipelineMode === 'cloud' || cfg.pipelineMode === 'local') {
+          setPipelineTab(cfg.pipelineMode);
+        }
       }
       // Check if user is already logged in (persisted session)
       try {
@@ -961,7 +989,7 @@ export default function App() {
       setKeysLoaded(true);
     });
 
-    // Shared callbacks for both pipelines
+    // Shared callbacks for legacy pipelines (Deepgram+Groq, Cloud)
     const pipelineCallbacks = {
       onTranscript: (text: string, isFinal: boolean) => {
         setLiveTranscript(text);
@@ -979,12 +1007,12 @@ export default function App() {
         const newSug: Suggestion = { id, text, type };
         setSuggestions(prev => [newSug, ...prev].slice(0, 5));
 
-        // Whisper the suggestion through earpiece
-        Speech.stop(); // Cancel any current speech to stay real-time
+        // Whisper the suggestion through earpiece (legacy mode uses expo-speech TTS)
+        Speech.stop();
         Speech.speak(text, {
           language: 'en-US',
           pitch: 1.0,
-          rate: 1.1, // Slightly fast — coach pacing
+          rate: 1.1,
           volume: 0.8,
         });
       },
@@ -1000,9 +1028,42 @@ export default function App() {
       },
     };
 
-    // Wire both pipelines — active one determined at start time
+    // Wire legacy pipelines
     pipeline.init(pipelineCallbacks);
     cloudPipeline.init(pipelineCallbacks);
+
+    // Wire Gemini Live pipeline — audio goes directly to earpiece, no TTS step
+    geminiPipeline.init({
+      onTranscript: (text: string, isFinal: boolean) => {
+        setLiveTranscript(text);
+        if (isFinal) {
+          setTranscript((prev: string) => prev + (prev ? '\n' : '') + text);
+        }
+      },
+      onSuggestion: (text: string, latencyMs: number) => {
+        // Gemini's whispered coaching — show as suggestion card + update whisper display
+        setGeminiWhisper(text);
+        const id = `sug_${++sugIdRef.current}`;
+        const newSug: Suggestion = { id, text, type: 'phrase' };
+        setSuggestions(prev => [newSug, ...prev].slice(0, 5));
+        // NOTE: No expo-speech here — Gemini sends native audio directly to earpiece
+      },
+      onStatus: (pipelineStatus) => {
+        setStatus(pipelineStatus as PipelineStatus);
+      },
+      onError: (err: string) => {
+        console.error('[app] Gemini pipeline error:', err);
+        Alert.alert('Gemini Error', err);
+      },
+      onAudioChunk: (base64Pcm24k: string) => {
+        // Gemini audio response → play through earpiece
+        enqueueAudioChunk(base64Pcm24k);
+      },
+      onTurnComplete: () => {
+        // Gemini finished speaking — flush any remaining audio
+        flushAudioBuffer();
+      },
+    });
 
     startBreathing(false);
     return () => {
@@ -1131,36 +1192,79 @@ export default function App() {
   ).current;
 
   // ── Mode selection ──
-  const handleModeSelect = useCallback(async (selectedMode: CoachingMode) => {
-    const isCloud = RuntimeConfig.pipelineMode === 'cloud';
+  const handleModeSelect = useCallback(async (selectedMode: CoachingMode | 'teleprompter') => {
+    const pMode = RuntimeConfig.pipelineMode;
 
-    // Check requirements based on mode
-    if (!isCloud && (!RuntimeConfig.deepgramApiKey || !RuntimeConfig.groqApiKey)) {
-      Alert.alert(
-        'API Keys Required',
-        'Please configure your Deepgram and Groq API keys in Settings, or switch to Cloud mode.',
-        [{ text: 'Open Settings', onPress: () => setAppState('settings') }],
-      );
+    // ── Teleprompter: show input screen first ──
+    if (selectedMode === 'teleprompter') {
+      if (pMode !== 'gemini') {
+        Alert.alert('Gemini Required', 'Teleprompter mode requires Gemini Live. Switch to ⚡ Gemini Live in Settings.');
+        return;
+      }
+      if (!RuntimeConfig.geminiApiKey) {
+        Alert.alert('API Key Required', 'Please add your Gemini API key in Settings.', [{ text: 'Open Settings', onPress: () => setAppState('settings') }]);
+        return;
+      }
+      setAppState('teleprompter-input');
       return;
     }
 
-    if (isCloud) {
-      // Double-check auth — retry once in case session is still loading
-      let authed = await isAuthenticated();
-      if (!authed) {
-        // Wait a beat and retry — AsyncStorage session restore can be slow
-        await new Promise(r => setTimeout(r, 500));
-        authed = await isAuthenticated();
-      }
-      if (!authed) {
-        setIsLoggedIn(false);
-        Alert.alert(
-          'Sign In Required',
-          'Please sign in to use Wingman AI.',
-          [{ text: 'Open Settings', onPress: () => setAppState('settings') }],
-        );
+    // ── Gemini Live mode ──
+    if (pMode === 'gemini') {
+      if (!RuntimeConfig.geminiApiKey) {
+        Alert.alert('API Key Required', 'Please add your Gemini API key in Settings.', [{ text: 'Open Settings', onPress: () => setAppState('settings') }]);
         return;
       }
+
+      setMode(selectedMode);
+      RuntimeConfig.activeMode = selectedMode;
+      setAppState('active');
+      setSuggestions([]);
+      setTranscript('');
+      setLiveTranscript('');
+      setGeminiWhisper('');
+      setStatus('connecting');
+
+      try {
+        // Initialize earpiece audio playback
+        initAudioPlayback({ sampleRate: 24000, earpiece: true });
+
+        // Start Gemini Live in Wingman mode
+        geminiPipeline.startWingman(selectedMode);
+
+        // Start native audio capture → feeds PCM chunks to Gemini
+        const started = await startAudioCapture();
+        if (!started) throw new Error('Audio capture failed to start');
+      } catch (e: any) {
+        console.error('[app] Gemini start failed:', e?.message);
+        Alert.alert('Start Failed', e?.message || 'Could not start Gemini Live');
+        geminiPipeline.stop();
+        setStatus('idle');
+        setAppState('idle');
+      }
+      return;
+    }
+
+    // ── Cloud mode ──
+    if (pMode === 'cloud') {
+      if (!RuntimeConfig.deepgramApiKey && !RuntimeConfig.groqApiKey) {
+        let authed = await isAuthenticated();
+        if (!authed) {
+          await new Promise(r => setTimeout(r, 500));
+          authed = await isAuthenticated();
+        }
+        if (!authed) {
+          setIsLoggedIn(false);
+          Alert.alert('Sign In Required', 'Please sign in to use Wingman AI.', [{ text: 'Open Settings', onPress: () => setAppState('settings') }]);
+          return;
+        }
+      }
+    }
+
+    // ── Local mode ──
+    if (pMode === 'local' && (!RuntimeConfig.deepgramApiKey || !RuntimeConfig.groqApiKey)) {
+      Alert.alert('API Keys Required', 'Please configure your Deepgram and Groq API keys in Settings.', [{ text: 'Open Settings', onPress: () => setAppState('settings') }]);
+      return;
     }
 
     setMode(selectedMode);
@@ -1172,23 +1276,18 @@ export default function App() {
     setStatus('connecting');
 
     try {
-      if (isCloud) {
-        // Cloud mode: backend issues temp Deepgram token, Brain goes through our server
+      if (pMode === 'cloud') {
         await cloudPipeline.start(selectedMode);
       } else {
-        // Local mode: direct API keys
         pipeline.start();
       }
 
-      // Start native audio capture → feeds PCM chunks to active pipeline
       const started = await startAudioCapture();
-      if (!started) {
-        throw new Error('Audio capture failed to start');
-      }
+      if (!started) throw new Error('Audio capture failed to start');
     } catch (e: any) {
       console.error('[app] Start failed:', e?.message);
       Alert.alert('Start Failed', e?.message || 'Could not start audio capture');
-      if (isCloud) cloudPipeline.stop();
+      if (pMode === 'cloud') cloudPipeline.stop();
       else pipeline.stop();
       setStatus('idle');
       setAppState('idle');
@@ -1199,6 +1298,43 @@ export default function App() {
   const handleClosePanel = useCallback(() => {
     setAppState('idle');
   }, []);
+
+  // ── Start Teleprompter session ──
+  const handleStartTeleprompter = useCallback(async () => {
+    const hasScript = teleprompterInputMode === 'script' && teleprompterScript.trim();
+    const hasTopic = teleprompterInputMode === 'topic' && teleprompterTopic.trim();
+
+    if (!hasScript && !hasTopic) {
+      Alert.alert('Input Required', teleprompterInputMode === 'script' ? 'Paste or type the speech you want to deliver.' : 'Enter a topic for your speech.');
+      return;
+    }
+
+    setAppState('active');
+    setMode('social'); // placeholder — teleprompter doesn't use coaching modes
+    setSuggestions([]);
+    setTranscript('');
+    setLiveTranscript('');
+    setGeminiWhisper('');
+    setStatus('connecting');
+
+    try {
+      initAudioPlayback({ sampleRate: 24000, earpiece: true });
+
+      geminiPipeline.startTeleprompter(
+        hasScript ? teleprompterScript.trim() : null,
+        hasTopic ? teleprompterTopic.trim() : null,
+      );
+
+      const started = await startAudioCapture();
+      if (!started) throw new Error('Audio capture failed to start');
+    } catch (e: any) {
+      console.error('[app] Teleprompter start failed:', e?.message);
+      Alert.alert('Start Failed', e?.message || 'Could not start teleprompter');
+      geminiPipeline.stop();
+      setStatus('idle');
+      setAppState('idle');
+    }
+  }, [teleprompterInputMode, teleprompterScript, teleprompterTopic]);
 
   // ── Auth handlers ──
   const handleSignIn = useCallback(async () => {
@@ -1274,30 +1410,30 @@ export default function App() {
   // ── Settings save ──
   const handleSaveSettings = useCallback(async () => {
     // Update pipeline mode
-    RuntimeConfig.pipelineMode = useCloud ? 'cloud' : 'local';
+    RuntimeConfig.pipelineMode = pipelineTab;
 
-    if (!useCloud) {
-      setApiKeys({
-        deepgram: settingsDeepgram.trim(),
-        groq: settingsGroq.trim(),
-        openai: settingsOpenai.trim(),
-      });
-    }
+    setApiKeys({
+      deepgram: settingsDeepgram.trim(),
+      groq: settingsGroq.trim(),
+      openai: settingsOpenai.trim(),
+      gemini: settingsGemini.trim(),
+    });
     RuntimeConfig.userName = settingsName.trim();
     await saveConfig({
       deepgramKey: settingsDeepgram.trim(),
       groqKey: settingsGroq.trim(),
       openaiKey: settingsOpenai.trim(),
+      geminiKey: settingsGemini.trim(),
       userName: settingsName.trim(),
+      pipelineMode: pipelineTab,
     });
 
     // If cloud mode and not signed in, stay on settings so they can sign in
-    if (useCloud && !isLoggedIn) {
-      // Don't close settings — they still need to sign in
+    if (pipelineTab === 'cloud' && !isLoggedIn) {
       return;
     }
     setAppState('idle');
-  }, [settingsDeepgram, settingsGroq, settingsOpenai, settingsName, useCloud, isLoggedIn]);
+  }, [settingsDeepgram, settingsGroq, settingsOpenai, settingsGemini, settingsName, pipelineTab, isLoggedIn]);
 
   // ── Derived animation math ──
   const inv = stateV.interpolate({ inputRange: [0, 1], outputRange: [1, 0] });
@@ -1378,9 +1514,12 @@ export default function App() {
     `${Math.floor(sec / 60)}:${(sec % 60).toString().padStart(2, '0')}`;
 
   const label = (() => {
-    if (appState === 'settings') return '';
+    if (appState === 'settings' || appState === 'teleprompter-input') return '';
     if (appState === 'idle') {
       if (!keysLoaded) return 'Loading…';
+      if (RuntimeConfig.pipelineMode === 'gemini') {
+        return RuntimeConfig.geminiApiKey ? 'Slide to begin' : 'Tap ⚙ to add Gemini key';
+      }
       if (RuntimeConfig.pipelineMode === 'cloud') {
         return isLoggedIn ? 'Slide to begin' : 'Tap ⚙ to sign in';
       }
@@ -1388,9 +1527,9 @@ export default function App() {
       return 'Slide to begin';
     }
     if (appState === 'selecting') return 'Select a mode';
-    if (status === 'connecting') return 'Connecting…';
+    if (status === 'connecting') return 'Connecting to Gemini…';
     if (status === 'listening') return fmt(elapsed);
-    if (status === 'thinking') return 'Processing…';
+    if (status === 'thinking' || status === 'speaking' as any) return fmt(elapsed);
     return '';
   })();
 
@@ -1764,27 +1903,54 @@ export default function App() {
                 autoCapitalize="words"
               />
 
-              {/* ─── Mode Toggle: Cloud vs BYO Keys ─── */}
+              {/* ─── Pipeline Mode Toggle: Gemini / Cloud / BYO ─── */}
               <View style={s.toggleRow}>
                 <Pressable
-                  style={[s.toggleBtn, useCloud && s.toggleBtnActive]}
-                  onPress={() => setUseCloud(true)}
+                  style={[s.toggleBtn, pipelineTab === 'gemini' && s.toggleBtnActive]}
+                  onPress={() => setPipelineTab('gemini')}
                 >
-                  <Text style={[s.toggleBtnText, useCloud && s.toggleBtnTextActive]}>
+                  <Text style={[s.toggleBtnText, pipelineTab === 'gemini' && s.toggleBtnTextActive]}>
+                    ⚡ Gemini
+                  </Text>
+                </Pressable>
+                <Pressable
+                  style={[s.toggleBtn, pipelineTab === 'cloud' && s.toggleBtnActive]}
+                  onPress={() => setPipelineTab('cloud')}
+                >
+                  <Text style={[s.toggleBtnText, pipelineTab === 'cloud' && s.toggleBtnTextActive]}>
                     ☁️ Cloud
                   </Text>
                 </Pressable>
                 <Pressable
-                  style={[s.toggleBtn, !useCloud && s.toggleBtnActive]}
-                  onPress={() => setUseCloud(false)}
+                  style={[s.toggleBtn, pipelineTab === 'local' && s.toggleBtnActive]}
+                  onPress={() => setPipelineTab('local')}
                 >
-                  <Text style={[s.toggleBtnText, !useCloud && s.toggleBtnTextActive]}>
-                    🔑 BYO Keys
+                  <Text style={[s.toggleBtnText, pipelineTab === 'local' && s.toggleBtnTextActive]}>
+                    🔑 BYO
                   </Text>
                 </Pressable>
               </View>
 
-              {useCloud ? (
+              {pipelineTab === 'gemini' ? (
+                <View>
+                  <Text style={[s.settingsHint, { color: P.cyan, marginTop: 8, marginBottom: 4 }]}>
+                    ⚡ Gemini Live — native audio, lowest latency, always-listening + teleprompter mode
+                  </Text>
+                  <Text style={s.settingsLabel}>Google AI API Key</Text>
+                  <TextInput
+                    style={s.settingsInput}
+                    value={settingsGemini}
+                    onChangeText={setSettingsGemini}
+                    placeholder="AIzaSy..."
+                    placeholderTextColor={P.textMuted}
+                    secureTextEntry
+                    autoCapitalize="none"
+                  />
+                  <Text style={[s.settingsHint, { marginTop: 6 }]}>
+                    Get your key at aistudio.google.com → Get API key
+                  </Text>
+                </View>
+              ) : pipelineTab === 'cloud' ? (
                 isLoggedIn ? (
                   <View>
                     <Text style={[s.settingsHint, { color: P.success }]}>
@@ -1891,12 +2057,103 @@ export default function App() {
         )}
       </View>
 
+      {/* ─── Teleprompter Input Overlay ─── */}
+      {appState === 'teleprompter-input' && (
+        <KeyboardAvoidingView
+          style={StyleSheet.absoluteFill}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <Pressable
+            style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(3, 3, 8, 0.85)' }]}
+            onPress={() => setAppState('idle')}
+          />
+          <View style={[s.settingsPanel, { top: SH * 0.08 }]}>
+            <HudCorner position="tl" size={20} />
+            <HudCorner position="tr" size={20} />
+            <HudCorner position="bl" size={20} />
+            <HudCorner position="br" size={20} />
+
+            <Text style={s.settingsTitle}>🎤 TELEPROMPTER</Text>
+            <Text style={[s.settingsHint, { textAlign: 'center', marginBottom: 12 }]}>
+              AI speaks in your ear — you repeat it. Nobody knows.
+            </Text>
+
+            {/* Toggle: Topic vs Script */}
+            <View style={s.toggleRow}>
+              <Pressable
+                style={[s.toggleBtn, teleprompterInputMode === 'topic' && s.toggleBtnActive]}
+                onPress={() => setTeleprompterInputMode('topic')}
+              >
+                <Text style={[s.toggleBtnText, teleprompterInputMode === 'topic' && s.toggleBtnTextActive]}>
+                  💡 Topic
+                </Text>
+              </Pressable>
+              <Pressable
+                style={[s.toggleBtn, teleprompterInputMode === 'script' && s.toggleBtnActive]}
+                onPress={() => setTeleprompterInputMode('script')}
+              >
+                <Text style={[s.toggleBtnText, teleprompterInputMode === 'script' && s.toggleBtnTextActive]}>
+                  📝 Script
+                </Text>
+              </Pressable>
+            </View>
+
+            {teleprompterInputMode === 'topic' ? (
+              <>
+                <Text style={s.settingsLabel}>Tell the AI what to talk about</Text>
+                <TextInput
+                  style={s.settingsInput}
+                  value={teleprompterTopic}
+                  onChangeText={setTeleprompterTopic}
+                  placeholder="e.g. motivational speech for my team"
+                  placeholderTextColor={P.textMuted}
+                  autoCapitalize="sentences"
+                />
+                <Text style={[s.settingsHint, { marginTop: 6 }]}>
+                  AI creates the speech and feeds it to you line by line
+                </Text>
+              </>
+            ) : (
+              <>
+                <Text style={s.settingsLabel}>Paste your speech</Text>
+                <TextInput
+                  style={[s.settingsInput, { height: 140, textAlignVertical: 'top' }]}
+                  value={teleprompterScript}
+                  onChangeText={setTeleprompterScript}
+                  placeholder="Good morning everyone. Today I want to talk about..."
+                  placeholderTextColor={P.textMuted}
+                  multiline
+                  autoCapitalize="sentences"
+                />
+                <Text style={[s.settingsHint, { marginTop: 6 }]}>
+                  AI reads it to you line by line — you repeat
+                </Text>
+              </>
+            )}
+
+            <Pressable style={[s.settingsSaveBtn, { backgroundColor: P.success }]} onPress={handleStartTeleprompter}>
+              <Text style={[s.settingsSaveText, { color: P.bg }]}>BEGIN</Text>
+            </Pressable>
+          </View>
+        </KeyboardAvoidingView>
+      )}
+
       {/* ─── Live Transcript (when active) ─── */}
       {isActive && liveTranscript !== '' && (
         <View style={s.transcriptBar}>
           <Text style={s.transcriptDot}>●</Text>
           <Text style={s.transcriptText} numberOfLines={2}>
             {liveTranscript}
+          </Text>
+        </View>
+      )}
+
+      {/* ─── Gemini Whisper Bar (what AI is saying in your ear) ─── */}
+      {isActive && geminiWhisper !== '' && RuntimeConfig.pipelineMode === 'gemini' && (
+        <View style={[s.transcriptBar, { backgroundColor: 'rgba(108, 108, 241, 0.08)', borderColor: 'rgba(108, 108, 241, 0.15)' }]}>
+          <Text style={[s.transcriptDot, { color: P.violet }]}>🎧</Text>
+          <Text style={[s.transcriptText, { color: P.violet, fontStyle: 'normal', fontWeight: '500' }]} numberOfLines={2}>
+            {geminiWhisper}
           </Text>
         </View>
       )}
