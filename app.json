@@ -1,0 +1,53 @@
+{
+  "expo": {
+    "name": "Wingman AI",
+    "slug": "wingman-ai",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": true,
+    "plugins": [
+      "./plugins/withWingmanAudio",
+      [
+        "expo-av",
+        {
+          "microphonePermission": "Wingman AI needs microphone access to listen to conversations and provide real-time coaching."
+        }
+      ]
+    ],
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0A0A0F"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "io.dappily.wingman",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "Wingman AI needs microphone access to listen to conversations and provide real-time coaching.",
+        "UIBackgroundModes": [
+          "audio"
+        ],
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/icon.png",
+        "backgroundColor": "#0A0A0F"
+      },
+      "edgeToEdgeEnabled": true,
+      "package": "io.dappily.wingman",
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS"
+      ]
+    },
+    "extra": {
+      "eas": {
+        "projectId": "3586d5d1-11a8-4bda-a58d-e4086ebc303a"
+      }
+    }
+  }
+}

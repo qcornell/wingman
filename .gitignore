@@ -1,0 +1,9 @@
+@"
+node_modules
+.expo
+android/build
+.env
+*.log
+dist
+build
+"@ | Set-Content .gitignoregnore
