@@ -3,16 +3,15 @@
  * ║  Wingman AI — Audio Playback for Gemini Live        ║
  * ║                                                      ║
  * ║  Plays 24kHz PCM audio chunks from Gemini through   ║
- * ║  the earpiece/speaker. Handles buffering to avoid    ║
- * ║  the chipmunk effect and crashes.                    ║
+ * ║  the speaker/earpiece.                               ║
  * ║                                                      ║
- * ║  Strategy: Accumulate small chunks into ~0.5s        ║
- * ║  buffers before sending to native audio player.      ║
- * ║  This reduces RN bridge traffic by ~20x.             ║
+ * ║  Android: Native AudioTrack via WingmanAudioModule  ║
+ * ║    — no file I/O, no expo-file-system dependency    ║
+ * ║  iOS: expo-av with temp WAV file                    ║
  * ╚══════════════════════════════════════════════════════╝
  */
 
-import { Platform } from 'react-native';
+import { Platform, NativeModules } from 'react-native';
 
 // ─── Types ───
 
@@ -26,8 +25,9 @@ export interface AudioPlaybackOptions {
 // ─── Constants ───
 
 const DEFAULT_SAMPLE_RATE = 24000;
-const BUFFER_THRESHOLD_BYTES = 24000; // ~0.5s of 24kHz 16-bit mono = 24000 bytes
-const MAX_QUEUE_SIZE = 50; // Safety valve
+// Buffer ~0.5s of 24kHz 16-bit mono before sending to native player
+const BUFFER_THRESHOLD_BYTES = 24000;
+const MAX_QUEUE_SIZE = 50;
 
 // ─── State ───
 
@@ -36,18 +36,14 @@ let pendingSize = 0;
 let isPlaying = false;
 let currentOptions: AudioPlaybackOptions = {
   sampleRate: DEFAULT_SAMPLE_RATE,
-  earpiece: true,
+  earpiece: false,
 };
 
-// Queue of ready-to-play buffers
 let playbackQueue: string[] = [];
 let isProcessingQueue = false;
 
 // ─── Public API ───
 
-/**
- * Initialize the audio playback system
- */
 export function initAudioPlayback(options?: Partial<AudioPlaybackOptions>) {
   if (options) {
     currentOptions = { ...currentOptions, ...options };
@@ -58,41 +54,31 @@ export function initAudioPlayback(options?: Partial<AudioPlaybackOptions>) {
   isProcessingQueue = false;
   isPlaying = false;
 
-  // Configure audio session for playback through earpiece
-  configureAudioSession();
+  if (Platform.OS === 'ios') {
+    configureIOSAudioSession();
+  }
 }
 
-/**
- * Enqueue a base64 PCM audio chunk from Gemini (24kHz, 16-bit, mono)
- */
 export function enqueueAudioChunk(base64Pcm: string) {
   if (!base64Pcm) return;
 
-  // Decode base64 to bytes
   const bytes = base64ToUint8Array(base64Pcm);
   if (bytes.length === 0) return;
 
   pendingChunks.push(bytes);
   pendingSize += bytes.length;
 
-  // Flush when we have enough data (~0.5s)
   if (pendingSize >= BUFFER_THRESHOLD_BYTES) {
     flushBuffer();
   }
 }
 
-/**
- * Force flush any remaining audio (call on turn complete)
- */
 export function flushAudioBuffer() {
   if (pendingSize > 0) {
     flushBuffer();
   }
 }
 
-/**
- * Stop all audio playback and clear buffers
- */
 export function stopAudioPlayback() {
   pendingChunks = [];
   pendingSize = 0;
@@ -100,13 +86,15 @@ export function stopAudioPlayback() {
   isProcessingQueue = false;
   isPlaying = false;
 
-  // Stop any currently playing expo-av sound
-  stopCurrentSound();
+  if (Platform.OS === 'android') {
+    try {
+      NativeModules.WingmanAudio?.stopPlayback?.();
+    } catch {}
+  } else {
+    stopCurrentIOSSound();
+  }
 }
 
-/**
- * Check if audio is currently playing
- */
 export function isAudioPlaying(): boolean {
   return isPlaying || playbackQueue.length > 0;
 }
@@ -116,7 +104,6 @@ export function isAudioPlaying(): boolean {
 function flushBuffer() {
   if (pendingChunks.length === 0) return;
 
-  // Merge all pending chunks into one buffer
   const merged = new Uint8Array(pendingSize);
   let offset = 0;
   for (const chunk of pendingChunks) {
@@ -124,23 +111,17 @@ function flushBuffer() {
     offset += chunk.length;
   }
 
-  // Convert to base64 for passing to native player
   const base64 = uint8ArrayToBase64(merged);
-
-  // Reset pending
   pendingChunks = [];
   pendingSize = 0;
 
-  // Safety valve: if queue is too large, drop oldest
   if (playbackQueue.length > MAX_QUEUE_SIZE) {
     console.warn('[audio-playback] Queue overflow, dropping old buffers');
     playbackQueue = playbackQueue.slice(-10);
   }
 
-  // Add to playback queue
   playbackQueue.push(base64);
 
-  // Start processing queue if not already
   if (!isProcessingQueue) {
     processQueue();
   }
@@ -157,7 +138,11 @@ async function processQueue() {
     isPlaying = true;
 
     try {
-      await playPcmBuffer(base64Pcm);
+      if (Platform.OS === 'android') {
+        await playPcmAndroid(base64Pcm);
+      } else {
+        await playPcmIOS(base64Pcm);
+      }
     } catch (e: any) {
       console.warn('[audio-playback] Play error:', e?.message);
     }
@@ -167,82 +152,94 @@ async function processQueue() {
   isProcessingQueue = false;
 }
 
-// ─── Internal: Native Audio ───
+// ─── Android: Native AudioTrack playback ───
 
-let currentSound: any = null;
+async function playPcmAndroid(base64Pcm: string): Promise<void> {
+  const { WingmanAudio } = NativeModules;
+  if (!WingmanAudio?.playPcmBase64) {
+    console.warn('[audio-playback] WingmanAudio.playPcmBase64 not available');
+    return;
+  }
 
-async function playPcmBuffer(base64Pcm: string): Promise<void> {
-  // Strategy: Write PCM to a temp WAV file, play with expo-av
-  // This is the most reliable cross-platform approach
-  
+  // React Native bridge turns the Kotlin Promise parameter into a JS Promise automatically
+  await WingmanAudio.playPcmBase64(base64Pcm, currentOptions.sampleRate);
+}
+
+// ─── iOS: expo-av WAV file playback ───
+
+let currentIOSSound: any = null;
+
+async function playPcmIOS(base64Pcm: string): Promise<void> {
   try {
     const { Audio } = require('expo-av');
     const FileSystem = require('expo-file-system');
 
-    // Create WAV header for the PCM data
     const pcmBytes = base64ToUint8Array(base64Pcm);
     const wavBase64 = createWavBase64(pcmBytes, currentOptions.sampleRate);
 
-    // Write to temp file
     const tempPath = `${FileSystem.cacheDirectory}wingman_playback_${Date.now()}.wav`;
-    await FileSystem.writeAsStringAsync(tempPath, wavBase64, {
-      encoding: FileSystem.EncodingType.Base64,
-    });
+    await FileSystem.writeAsStringAsync(tempPath, wavBase64, { encoding: 'base64' });
 
-    // Configure audio for earpiece or speaker
     await Audio.setAudioModeAsync({
-      allowsRecordingIOS: true, // Needed to keep recording active
+      allowsRecordingIOS: true,
       playsInSilentModeIOS: true,
       staysActiveInBackground: true,
-      // Earpiece routing: use PlayAndRecord WITHOUT DefaultToSpeaker
       ...(currentOptions.earpiece
-        ? {
-            // Earpiece/Bluetooth: PlayAndRecord + AllowBluetooth
-            interruptionModeIOS: 1, // DoNotMix
-          }
-        : {
-            // Speaker: Default
-            interruptionModeIOS: 0, // MixWithOthers
-          }),
+        ? { interruptionModeIOS: 1 }
+        : { defaultToSpeaker: true, interruptionModeIOS: 1 }),
     });
 
-    // Play the WAV
-    const { sound } = await Audio.Sound.createAsync(
-      { uri: tempPath },
-      { shouldPlay: true, volume: 1.0 },
-    );
-    currentSound = sound;
+    const durationMs = (pcmBytes.length / (currentOptions.sampleRate * 2)) * 1000;
 
-    // Wait for playback to finish
     await new Promise<void>((resolve) => {
-      sound.setOnPlaybackStatusUpdate((status: any) => {
-        if (status.didJustFinish) {
-          resolve();
-        }
+      let resolved = false;
+      const done = () => { if (!resolved) { resolved = true; resolve(); } };
+
+      const timeout = setTimeout(() => {
+        console.warn('[audio-playback] iOS playback timeout — advancing queue');
+        done();
+      }, durationMs + 1500);
+
+      Audio.Sound.createAsync(
+        { uri: tempPath },
+        { shouldPlay: true, volume: 1.0 },
+        (status: any) => {
+          if (status.didJustFinish || status.error) {
+            clearTimeout(timeout);
+            done();
+          }
+        },
+      ).then(({ sound }: any) => {
+        currentIOSSound = sound;
+      }).catch((err: any) => {
+        clearTimeout(timeout);
+        console.warn('[audio-playback] iOS createAsync failed:', err?.message);
+        done();
       });
     });
 
-    // Cleanup
-    await sound.unloadAsync();
-    currentSound = null;
+    if (currentIOSSound) {
+      try { await currentIOSSound.unloadAsync(); } catch {}
+      currentIOSSound = null;
+    }
     try { await FileSystem.deleteAsync(tempPath, { idempotent: true }); } catch {}
   } catch (e: any) {
-    console.error('[audio-playback] playPcmBuffer failed:', e?.message);
+    console.error('[audio-playback] iOS playPcm failed:', e?.message);
     throw e;
   }
 }
 
-async function stopCurrentSound() {
-  if (currentSound) {
+async function stopCurrentIOSSound() {
+  if (currentIOSSound) {
     try {
-      await currentSound.stopAsync();
-      await currentSound.unloadAsync();
+      await currentIOSSound.stopAsync();
+      await currentIOSSound.unloadAsync();
     } catch {}
-    currentSound = null;
+    currentIOSSound = null;
   }
 }
 
-async function configureAudioSession() {
+async function configureIOSAudioSession() {
   try {
     const { Audio } = require('expo-av');
     await Audio.setAudioModeAsync({
@@ -251,16 +248,12 @@ async function configureAudioSession() {
       staysActiveInBackground: true,
     });
   } catch (e: any) {
-    console.warn('[audio-playback] Audio session config failed:', e?.message);
+    console.warn('[audio-playback] iOS audio session config failed:', e?.message);
   }
 }
 
 // ─── Utility: WAV creation ───
 
-/**
- * Create a WAV file (base64) from raw PCM data.
- * Adds the 44-byte WAV header for 16-bit mono PCM.
- */
 function createWavBase64(pcmData: Uint8Array, sampleRate: number): string {
   const numChannels = 1;
   const bitsPerSample = 16;
@@ -273,26 +266,20 @@ function createWavBase64(pcmData: Uint8Array, sampleRate: number): string {
   const buffer = new ArrayBuffer(fileSize);
   const view = new DataView(buffer);
 
-  // RIFF header
   writeString(view, 0, 'RIFF');
   view.setUint32(4, fileSize - 8, true);
   writeString(view, 8, 'WAVE');
-
-  // fmt chunk
   writeString(view, 12, 'fmt ');
-  view.setUint32(16, 16, true); // chunk size
-  view.setUint16(20, 1, true);  // PCM format
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
   view.setUint16(22, numChannels, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, byteRate, true);
   view.setUint16(32, blockAlign, true);
   view.setUint16(34, bitsPerSample, true);
-
-  // data chunk
   writeString(view, 36, 'data');
   view.setUint32(40, dataSize, true);
 
-  // Copy PCM data
   const wavBytes = new Uint8Array(buffer);
   wavBytes.set(pcmData, headerSize);
 
@@ -314,7 +301,6 @@ function base64ToUint8Array(base64: string): Uint8Array {
     lookup[chars.charCodeAt(i)] = i;
   }
 
-  // Remove padding
   let len = base64.length;
   if (base64[len - 1] === '=') len--;
   if (base64[len - 1] === '=') len--;
@@ -323,7 +309,7 @@ function base64ToUint8Array(base64: string): Uint8Array {
   const bytes = new Uint8Array(bufferLength);
   let p = 0;
 
-  for (let i = 0; i < base64.length; i += 4) {
+  for (let i = 0; i < len; i += 4) {
     const e1 = lookup[base64.charCodeAt(i)];
     const e2 = lookup[base64.charCodeAt(i + 1)];
     const e3 = lookup[base64.charCodeAt(i + 2)];

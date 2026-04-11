@@ -39,6 +39,8 @@ export interface GeminiPipelineCallbacks {
   onAudioChunk: (base64Pcm24k: string) => void;
   /** Gemini finished a response (flush audio buffers) */
   onTurnComplete: () => void;
+  /** Mute/unmute mic to prevent barge-in feedback loop */
+  onMuteCapture?: (mute: boolean) => void;
 }
 
 export type GeminiPipelineStatus =
@@ -64,6 +66,7 @@ class GeminiWingmanPipeline {
   // Transcript accumulation
   private inputTranscriptBuffer = '';
   private lastSuggestionTime = 0;
+  private isMuted = false;
 
   init(cbs: GeminiPipelineCallbacks) {
     this.callbacks = cbs;
@@ -93,7 +96,7 @@ class GeminiWingmanPipeline {
       inputTranscription: true,
       outputTranscription: true,
       activityHandling: 'SERVER_VAD',
-      proactiveAudio: true, // KEY: Gemini speaks when IT decides to, not on button press
+      proactiveAudio: true,
     };
 
     this.doConnect(config);
@@ -112,13 +115,10 @@ class GeminiWingmanPipeline {
     let systemPrompt: string;
 
     if (speechText) {
-      // User provided a speech — feed it line by line
       systemPrompt = this.buildTeleprompterScriptPrompt(speechText);
     } else if (topic) {
-      // User wants Gemini to generate AND guide a speech
       systemPrompt = this.buildTeleprompterFreeformPrompt(topic);
     } else {
-      // Fallback
       systemPrompt = this.buildTeleprompterFreeformPrompt('a general motivational speech');
     }
 
@@ -126,6 +126,7 @@ class GeminiWingmanPipeline {
       model: 'gemini-2.5-flash-native-audio-latest',
       systemInstruction: systemPrompt,
       voiceName: voice || 'Kore',
+      // Teleprompter uses AUDIO — plays directly in earpiece
       responseModalities: ['AUDIO'],
       inputTranscription: true,
       outputTranscription: true,
@@ -199,6 +200,11 @@ class GeminiWingmanPipeline {
       },
 
       onAudioResponse: (base64Pcm) => {
+        // Mute mic while Gemini speaks to prevent barge-in feedback loop
+        if (!this.isMuted) {
+          this.isMuted = true;
+          this.callbacks?.onMuteCapture?.(true);
+        }
         // Raw audio to play through earpiece
         this.callbacks?.onAudioChunk(base64Pcm);
       },
@@ -231,6 +237,11 @@ class GeminiWingmanPipeline {
       },
 
       onTurnComplete: () => {
+        // Unmute mic after Gemini finishes speaking
+        if (this.isMuted) {
+          this.isMuted = false;
+          this.callbacks?.onMuteCapture?.(false);
+        }
         this.callbacks?.onTurnComplete();
         if (this.status === 'speaking') {
           this.setStatus('listening');
@@ -321,12 +332,13 @@ Feed ${userName} the following speech, one short phrase at a time. Wait for them
 3. **PACE YOURSELF.** Speak calmly and clearly. ${userName} needs to hear you, process, and then say it themselves.
 4. **HANDLE MISTAKES.** If ${userName} stumbles, gently repeat the current phrase. Don't move on until they've said it.
 5. **NATURAL BREAKS.** At paragraph breaks, pause slightly longer. If ${userName} pauses, that's okay — wait for them.
-6. **START IMMEDIATELY.** Begin with the first phrase as soon as the session starts. Say "Ready? Here we go." then start the first line.
+6. **TAKE A MOMENT.** When the session starts, take 3 seconds to read the speech and plan your pacing. Then say "Ready? Here we go." and start the first line.
 
 ## THE SPEECH
 ${speechText}
 
 ## EXAMPLE FLOW
+[3 second pause to prepare]
 You: "Ready? Here we go."
 You: "Good morning everyone"
 ${userName}: "Good morning everyone"
@@ -335,7 +347,7 @@ ${userName}: "I'm excited to share"
 You: "something that's been on my mind"
 ${userName}: "something that's been on my mind"
 
-Begin now.`;
+Take a moment to prepare, then begin.`;
   }
 
   /**
@@ -358,12 +370,13 @@ Generate a compelling speech about "${topic}" and feed it to ${userName} one sho
 4. **ADAPT.** If ${userName} adds their own words or riffs on a point, go with it. Adjust the next line to flow naturally from what they said.
 5. **GOOD SPEECH STRUCTURE:** Opening hook → 2-3 key points → Call to action → Strong close.
 6. **MATCH THEIR ENERGY.** If they're getting passionate, feed them more powerful lines. If they're calm, keep it measured.
-7. **START IMMEDIATELY.** Say "Ready? Here we go." then start with the opening line.
+7. **TAKE A MOMENT.** When the session starts, take 3 seconds to think about the speech structure. Then say "Ready? Here we go." and begin.
 
 ## SPEECH TOPIC
 "${topic}"
 
 ## EXAMPLE FLOW (for "motivational speech for my team")
+[3 second pause to think]
 You: "Ready? Here we go."
 You: "I want to talk about something important"
 ${userName}: "I want to talk about something important"  
@@ -372,7 +385,7 @@ ${userName}: "Every single one of you"
 You: "has shown up when it mattered most"
 ${userName}: "has shown up when it mattered most"
 
-Generate and guide the speech now.`;
+Take a moment to prepare, then begin.`;
   }
 }
 

@@ -1063,6 +1063,17 @@ export default function App() {
         // Gemini finished speaking — flush any remaining audio
         flushAudioBuffer();
       },
+      onMuteCapture: (mute: boolean) => {
+        // Pause/resume mic to prevent Gemini's audio from triggering barge-in
+        if (mute) {
+          stopAudioCapture();
+          console.log('[app] Mic muted — Gemini speaking');
+        } else {
+          startAudioCapture().then(() => {
+            console.log('[app] Mic unmuted — Gemini done');
+          });
+        }
+      },
     });
 
     startBreathing(false);
@@ -1227,7 +1238,7 @@ export default function App() {
 
       try {
         // Initialize earpiece audio playback
-        initAudioPlayback({ sampleRate: 24000, earpiece: true });
+        initAudioPlayback({ sampleRate: 24000, earpiece: false });
 
         // Start Gemini Live in Wingman mode
         geminiPipeline.startWingman(selectedMode);
@@ -1318,7 +1329,7 @@ export default function App() {
     setStatus('connecting');
 
     try {
-      initAudioPlayback({ sampleRate: 24000, earpiece: true });
+      initAudioPlayback({ sampleRate: 24000, earpiece: false });
 
       geminiPipeline.startTeleprompter(
         hasScript ? teleprompterScript.trim() : null,
@@ -1903,151 +1914,23 @@ export default function App() {
                 autoCapitalize="words"
               />
 
-              {/* ─── Pipeline Mode Toggle: Gemini / Cloud / BYO ─── */}
-              <View style={s.toggleRow}>
-                <Pressable
-                  style={[s.toggleBtn, pipelineTab === 'gemini' && s.toggleBtnActive]}
-                  onPress={() => setPipelineTab('gemini')}
-                >
-                  <Text style={[s.toggleBtnText, pipelineTab === 'gemini' && s.toggleBtnTextActive]}>
-                    ⚡ Gemini
-                  </Text>
-                </Pressable>
-                <Pressable
-                  style={[s.toggleBtn, pipelineTab === 'cloud' && s.toggleBtnActive]}
-                  onPress={() => setPipelineTab('cloud')}
-                >
-                  <Text style={[s.toggleBtnText, pipelineTab === 'cloud' && s.toggleBtnTextActive]}>
-                    ☁️ Cloud
-                  </Text>
-                </Pressable>
-                <Pressable
-                  style={[s.toggleBtn, pipelineTab === 'local' && s.toggleBtnActive]}
-                  onPress={() => setPipelineTab('local')}
-                >
-                  <Text style={[s.toggleBtnText, pipelineTab === 'local' && s.toggleBtnTextActive]}>
-                    🔑 BYO
-                  </Text>
-                </Pressable>
-              </View>
-
-              {pipelineTab === 'gemini' ? (
-                <View>
-                  <Text style={[s.settingsHint, { color: P.cyan, marginTop: 8, marginBottom: 4 }]}>
-                    ⚡ Gemini Live — native audio, lowest latency, always-listening + teleprompter mode
-                  </Text>
-                  <Text style={s.settingsLabel}>Google AI API Key</Text>
-                  <TextInput
-                    style={s.settingsInput}
-                    value={settingsGemini}
-                    onChangeText={setSettingsGemini}
-                    placeholder="AIzaSy..."
-                    placeholderTextColor={P.textMuted}
-                    secureTextEntry
-                    autoCapitalize="none"
-                  />
-                  <Text style={[s.settingsHint, { marginTop: 6 }]}>
-                    Get your key at aistudio.google.com → Get API key
-                  </Text>
-                </View>
-              ) : pipelineTab === 'cloud' ? (
-                isLoggedIn ? (
-                  <View>
-                    <Text style={[s.settingsHint, { color: P.success }]}>
-                      ✅ Signed in! You're ready to go.
-                    </Text>
-                    <Pressable
-                      style={[s.settingsSaveBtn, { backgroundColor: 'rgba(255,68,102,0.15)', borderColor: P.danger + '40', marginTop: 10 }]}
-                      onPress={handleSignOut}
-                    >
-                      <Text style={[s.settingsSaveText, { color: P.danger }]}>SIGN OUT</Text>
-                    </Pressable>
-                  </View>
-                ) : (
-                  <View>
-                    {authError !== '' && (
-                      <Text style={{ color: P.danger, fontSize: 12, marginBottom: 8 }}>
-                        {authError}
-                      </Text>
-                    )}
-                    <Text style={s.settingsLabel}>Email</Text>
-                    <TextInput
-                      style={s.settingsInput}
-                      value={authEmail}
-                      onChangeText={setAuthEmail}
-                      placeholder="you@email.com"
-                      placeholderTextColor={P.textMuted}
-                      keyboardType="email-address"
-                      autoCapitalize="none"
-                    />
-                    <Text style={s.settingsLabel}>Password</Text>
-                    <TextInput
-                      style={s.settingsInput}
-                      value={authPassword}
-                      onChangeText={setAuthPassword}
-                      placeholder="••••••••"
-                      placeholderTextColor={P.textMuted}
-                      secureTextEntry
-                      autoCapitalize="none"
-                    />
-                    <View style={{ flexDirection: 'row', gap: 10, marginTop: 10 }}>
-                      <Pressable
-                        style={[s.settingsSaveBtn, { flex: 1, opacity: authLoading ? 0.5 : 1 }]}
-                        onPress={handleSignIn}
-                        disabled={authLoading}
-                      >
-                        <Text style={s.settingsSaveText}>
-                          {authLoading ? 'LOADING...' : 'SIGN IN'}
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        style={[s.settingsSaveBtn, { flex: 1, backgroundColor: 'rgba(0,212,255,0.08)', borderColor: P.cyan + '30', opacity: authLoading ? 0.5 : 1 }]}
-                        onPress={handleSignUp}
-                        disabled={authLoading}
-                      >
-                        <Text style={[s.settingsSaveText, { color: P.cyan }]}>
-                          {authLoading ? '...' : 'SIGN UP'}
-                        </Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                )
-              ) : (
-                <>
-                  <Text style={s.settingsLabel}>Deepgram API Key</Text>
-                  <TextInput
-                    style={s.settingsInput}
-                    value={settingsDeepgram}
-                    onChangeText={setSettingsDeepgram}
-                    placeholder="dg_..."
-                    placeholderTextColor={P.textMuted}
-                    secureTextEntry
-                    autoCapitalize="none"
-                  />
-
-                  <Text style={s.settingsLabel}>Groq API Key</Text>
-                  <TextInput
-                    style={s.settingsInput}
-                    value={settingsGroq}
-                    onChangeText={setSettingsGroq}
-                    placeholder="gsk_..."
-                    placeholderTextColor={P.textMuted}
-                    secureTextEntry
-                    autoCapitalize="none"
-                  />
-
-                  <Text style={s.settingsLabel}>OpenAI API Key (optional — for memory)</Text>
-                  <TextInput
-                    style={s.settingsInput}
-                    value={settingsOpenai}
-                    onChangeText={setSettingsOpenai}
-                    placeholder="sk-..."
-                    placeholderTextColor={P.textMuted}
-                    secureTextEntry
-                    autoCapitalize="none"
-                  />
-                </>
-              )}
+              {/* ─── Gemini API Key ─── */}
+              <Text style={[s.settingsHint, { color: P.cyan, marginTop: 12, marginBottom: 4 }]}>
+                ⚡ Powered by Gemini Live — native audio, real-time coaching
+              </Text>
+              <Text style={s.settingsLabel}>Google AI API Key</Text>
+              <TextInput
+                style={s.settingsInput}
+                value={settingsGemini}
+                onChangeText={setSettingsGemini}
+                placeholder="AIzaSy..."
+                placeholderTextColor={P.textMuted}
+                secureTextEntry
+                autoCapitalize="none"
+              />
+              <Text style={[s.settingsHint, { marginTop: 6 }]}>
+                Get your key at aistudio.google.com → Get API key
+              </Text>
 
               <Pressable style={s.settingsSaveBtn} onPress={handleSaveSettings}>
                 <Text style={s.settingsSaveText}>SAVE</Text>

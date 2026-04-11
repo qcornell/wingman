@@ -166,9 +166,28 @@ function doConnect(wsUrl: string, config: GeminiLiveConfig) {
     sendSetup(config);
   };
 
-  ws.onmessage = (event) => {
+  ws.onmessage = async (event) => {
     try {
-      const msg = JSON.parse(event.data as string);
+      let text: string;
+      const raw = event.data;
+
+      if (typeof raw === 'string') {
+        text = raw;
+      } else if (raw && typeof raw.text === 'function') {
+        // Blob — React Native WebSocket sends Blobs for JSON frames
+        text = await raw.text();
+      } else if (raw && raw.constructor && raw.constructor.name === 'Blob') {
+        // Blob fallback via Response API
+        text = await new Response(raw).text();
+      } else if (raw instanceof ArrayBuffer) {
+        // ArrayBuffer
+        text = new TextDecoder().decode(raw);
+      } else {
+        console.warn('[gemini-live] Unknown message type:', typeof raw);
+        return;
+      }
+
+      const msg = JSON.parse(text);
       handleServerMessage(msg);
     } catch (e) {
       console.warn('[gemini-live] Failed to parse message:', e);
@@ -241,16 +260,10 @@ function sendSetup(config: GeminiLiveConfig) {
     setupMsg.setup.output_audio_transcription = {};
   }
 
-  // Proactive audio — at setup level
-  if (config.proactiveAudio) {
-    setupMsg.setup.proactive_audio = {
-      enabled: true,
-    };
-  }
-
-  // NOTE: activity_handling / realtime_input_config omitted for now —
-  // SERVER_VAD is the default behavior. The enum values differ between
-  // Vertex AI and Google AI Studio endpoints. Barge-in works by default.
+  // NOTE: proactive_audio and activity_handling are NOT supported on
+  // gemini-2.5-flash-native-audio via the Google AI Studio endpoint.
+  // These features may be available on Vertex AI or future model versions.
+  // Barge-in (SERVER_VAD) works by default without explicit config.
 
   console.log('[gemini-live] Sending setup:', JSON.stringify(setupMsg, null, 2));
   ws.send(JSON.stringify(setupMsg));
